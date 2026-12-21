@@ -72,12 +72,16 @@ Both of these must match before you flash:
 | Factory firmware | Status |
 |---|---|
 | **V0.05** | **Confirmed** by several users (see below) |
-| V0.04 | Not confirmed. It might be fine, but nobody has tried it yet |
+| V0.04 | **Not verified with N45.** A user reports running their own modified N39 on it. Try it at your own risk, with no guarantee (see below) |
 | Anything else | Unknown. Don't flash |
 
 Why the version matters: the update only rewrites the radio's program. The sounds and configuration data stay where
-the factory firmware put them, and this image is laid out for **V0.05**. V0.04 keeps the same data 48 bytes earlier. If
-your radio is on V0.04 and you try it anyway, please report what happened so others know.
+the factory firmware put them, and this image is laid out for **V0.05**. V0.04 keeps the same data 48 bytes earlier.
+
+**V0.04 radios:** a user reports getting N39 to run on one `NRFB` V0.04 / V1.7 radio, using a version of the file they
+repackaged themselves. That file isn't from this project and hasn't been checked here. N45 hasn't been tried on a V0.04
+radio, so we can't say whether it works. If you try it, you do so at your own risk and with no guarantee: the radio could
+be left with a dark screen. Please report what happened so others know.
 
 ### Radios reported working
 
