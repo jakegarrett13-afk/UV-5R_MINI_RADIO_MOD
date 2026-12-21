@@ -49,7 +49,7 @@ try:
             continue
         if crc16(f[:-2]) != int.from_bytes(f[-2:], 'little'):
             raise SystemExit('Response CRC mismatch')
-        if f[4] != 0x70 or n not in (49,81,89,97,101,105,109,121,125,129,145,149,181):   # 145: N34+, 149: N36+, 181: N38+
+        if f[4] != 0x70 or n not in (49,81,89,97,101,105,109,121,125,129,145,149,181,209):   # 145: N34+, 149: N36+, 181: N38+, 209: N42-N44 test builds
             raise SystemExit('Unexpected diagnostic response: ' + f.hex())
         d = struct.unpack('<%dI' % ((n-1)//4), f[5:-2])
         names = ['magic', 'build', 'ticks', 'rf_chip', 'spi_errors', 'pr_out_dir_die',
@@ -90,9 +90,11 @@ try:
         if len(d) >= 36:  # N34+: the RF chip's power-on values of the Mini-only init registers
             vals = [d[32 + k // 2] >> (16 * (k % 2)) & 0xffff for k in range(7)]
             out |= {'rf_poweron': {r: hex(v) for r, v in zip(['0x17', '0x25', '0x3a', '0x42', '0x4c', '0x4d', '0x4e'], vals)}}
-        if len(d) >= 37:  # N36+: battery (PB3 >> 2), smoothed, bars (6 = critical, 255 = not yet), lowest threshold
+        if len(d) >= 37:  # N36+: battery (PB3 >> 2; N40+: in stock's units), smoothed, bars (6 = critical, 255 = not yet), lowest threshold
             out |= {'battery_raw': d[36] & 0xff, 'battery_avg': (d[36] >> 8) & 0xff, 'battery_bars': (d[36] >> 16) & 0xff,
                     'battery_threshold_low': d[36] >> 24}
+            if d[1] >= 40:
+                out |= {'battery_volts': round(((d[36] >> 8) & 0xff) * 0.0435, 2)}
         if len(d) >= 45:  # N38+: TEXT reply windows (ms from our unkey to the reply carrier / to sync), oldest first
             ms = lambda v: None if v == 0xffff else v
             out |= {'text_reply_windows': [{'carrier_ms': ms(w & 0xffff), 'sync_ms': ms(w >> 16)} for w in d[37:45] if w]}

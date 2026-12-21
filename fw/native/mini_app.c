@@ -1,4 +1,18 @@
-/* Native Mini port, milestone N39: TEXT title shows the frequency and HIGH/LOW power again (timing only in diag).
+/* Native Mini port, milestone N45: SETTINGS > DISPLAY > VIEW: SINGLE shows only the active side, large, and locks A/B
+ * (GitHub issues 10, 12); the PTT TEST page is gone.
+ * N44: a PTT press also needs a real press voltage on the PTT line (a headset plug only pulls
+ * it part of the way down).
+ * N43: plugging a headset (or the cable) in or out no longer keys up: the PTT line has to stay
+ * low for 200 ms without a break.
+ * N42 (TEST build): PTT TEST page under SETTINGS > SYSTEM: the PTT-B line's voltage with a
+ * headset plugged in (it keys up by itself).
+ * N41: ported from the UV-5RM firmware's 2026-12-20 changes: AFC off (a strong signal
+ * 12.5 kHz away no longer comes through), narrow filter tighter than wide, TEXT DEVICE ID (messages end " -NAME").
+ * MIC GAIN default 55 (was the calibration value, 35).
+ * N40: battery gauge reads full again (stock's scale and stock's "full" step, volts in
+ * SETTINGS); airband 108-136 MHz AM receive in the VFO, channels and scan (receive only; after lllSANTOSlll's patch,
+ * GitHub issue 8).
+ * N39: TEXT title shows the frequency and HIGH/LOW power again (timing only in diag).
  * N38: TEXT tail 100 -> 20 ms; reply-window timing measured (TEXT title, diag).
  * N37: TEXT hunts the other radio's frequency offset (receive offset per try, the
  * working one remembered).
@@ -91,6 +105,9 @@ static u32 text_diag2(void);
 static u32 text_window(unsigned i);
 static u8 bat_level, bat_th[6];           /* N36 battery (defined with the battery code) */
 static u16 bat_raw, bat_avg16;
+static unsigned battery_mv(void);
+#define DEV_ID_MAX 10
+static u8 dev_id[DEV_ID_MAX], dev_id_len;   /* N41: SETTINGS > SYSTEM > DEVICE ID, 0 = none */
 
 /* Read-only telemetry, sent only on a diagnostic request at idle UART speed. */
 void mini_diag_reply(void)
@@ -98,7 +115,7 @@ void mini_diag_reply(void)
     extern bool uart_update_cmd(u8, u8 *, u32);
     u32 d[45];
     unsigned i;
-    d[0] = 0x334e494d; d[1] = 39; d[2] = native_ticks; d[3] = native_chip;
+    d[0] = 0x334e494d; d[1] = 45; d[2] = native_ticks; d[3] = native_chip;
     d[4] = spi_errors;
     d[5] = p33_rx_1byte(R3_PR_OUT) | (p33_rx_1byte(R3_PR_DIR) << 8)
            | (p33_rx_1byte(R3_PR_DIE) << 16);
@@ -218,6 +235,7 @@ static const u8 set_magic[4] = {'M', 'S', '1', 0};
 static unsigned set_next = SET_SLOTS;   /* first blank slot; SET_SLOTS = full (erase before next write) */
 static bool set_locked;                 /* sector holds foreign data or the store failed: never write */
 static u32 set_saves, set_fail;
+static unsigned set_erases;              /* N41: sector erases since power-on (the MS3 record is then written again) */
 static u32 set_saves_status(void)
 {
     return (set_saves & 0xffff) | ((set_fail & 0xff) << 16) | ((u32)(set_next > 127 ? 127 : set_next) << 24)
@@ -334,6 +352,7 @@ static bool settings_write(const u8 *rec)
     if (set_next >= SET_SLOTS) {
         /* Full: erase only if slot 0 still carries our magic, then confirm the whole sector is blank. */
         if (!nor_read(SET_SECTOR, r, SET_SLOT) || memcmp(r, set_magic, 4)) { set_locked = true; return false; }
+        ++set_erases;
         if (!nor_erase_settings()) { ++set_fail; set_locked = true; return false; }
         for (i = 0; i < SET_SLOTS; ++i)
             if (!nor_read(SET_SECTOR + i * SET_SLOT, r, SET_SLOT) || !all_ff(r, SET_SLOT)) {
@@ -493,11 +512,12 @@ static struct mini_rf_tone want_tone;   /* receive tone for the next tune: chann
 static bool cur_narrow(void);
 static bool in_app(void);
 /* N26: while receive is already running, a re-tune is the quiet scan hop (no REG 0x30 off, no pop); the full
- * mini_rf_tune runs after TX, at power-up, after an app (frequency_hz is 0 then) and for AM / wide-range apps. */
+ * mini_rf_tune runs after TX, at power-up, after an app (frequency_hz is 0 then), for wide-range apps, and (N40) when
+ * the hop refuses because the frequency moves between the AM airband and FM. */
 static bool tune(u32 hz)
 {
     if (!in_app()) radio.narrow = cur_narrow();
-    if (radio.frequency_hz && !radio.transmitting && !radio.am_applied && !radio.wide_range && mini_rf_rx_range(&radio, hz)) {
+    if (radio.frequency_hz && !radio.transmitting && !radio.wide_range && mini_rf_rx_range(&radio, hz)) {
         struct mini_rf_tone t = want_tone;
         if (t.kind > MINI_TONE_DCS_I) t.kind = MINI_TONE_NONE;
         radio.rx_tone = t;
@@ -548,7 +568,7 @@ static bool lbcd_hz(const u8 *b, u32 *hz)
 }
 static bool rx_allowed(u32 hz)
 {
-    return (hz >= 136000000 && hz <= 174000000) || (hz >= 400000000 && hz <= 520000000);
+    return mini_rf_is_air(hz) || (hz >= 136000000 && hz <= 174000000) || (hz >= 400000000 && hz <= 520000000);
 }
 static bool channel_load(unsigned n, struct channel *c)
 {
@@ -918,6 +938,88 @@ static const char *mode_short(void)
 #define LABEL_X (MARGIN + 22)
 static u32 tx_elapsed_s(void);
 static int rssi_dbm(void) { return (int)(radio.rssi / 2) - 160; }
+/* The mode line FM / power / shift / tones / WIDE or NAR (N26: TX tone and shift). */
+static void draw_mode_line(unsigned i, const struct channel *cp, bool chan, int base3)
+{
+    struct mini_rf_tone t = chan ? cp->tone : tone_at(vfo_tone[i]), tt = chan ? cp->txtone : tone_at(vfo_txtone[i]);
+    bool high = chan ? cp->power == 0 : tx_high, narrow = chan ? cp->narrow : vfo_narrow[i];
+    u32 rx = chan ? cp->rx_hz : vfo_hz[i], tx = chan ? cp->tx_hz : vfo_tx_hz(i);
+    bool dcs = t.kind == MINI_TONE_DCS_N || t.kind == MINI_TONE_DCS_I || tt.kind == MINI_TONE_DCS_N || tt.kind == MINI_TONE_DCS_I;
+    int x = MARGIN;
+    x = g_text(&F5, x, base3, mini_rf_is_air(rx) ? "AM" : "FM", mini_rf_is_air(rx) ? C_AMBER : C_DIM) + F5.w;   /* N40: airband */
+    if (!mini_rf_is_air(rx)) x = g_text(&F5, x, base3, high ? "HIGH" : "LOW", C_WHITE) + F5.w;
+    if (tx && tx != rx && !mini_rf_is_air(rx)) x = g_text(&F5, x, base3, tx > rx ? "+" : "-", C_WHITE) + F5.w;
+    if ((t.kind != MINI_TONE_NONE || tt.kind != MINI_TONE_NONE) && !mini_rf_is_air(rx))
+        x = g_text(&F5, x, base3, t.kind != MINI_TONE_NONE && tt.kind != MINI_TONE_NONE ? (dcs ? "DTCS" : "TSQL")
+                                  : t.kind != MINI_TONE_NONE ? (dcs ? "DTCS-R" : "TSQL-R") : (dcs ? "DCS-T" : "TONE"), C_BLUE) + F5.w;
+    if ((chan && !cp->tx_hz) || mini_rf_is_air(rx)) x = g_text(&F5, x, base3, "RXO", C_AMBER) + F5.w;
+    g_text_right(&F5, 122, base3, narrow ? "NAR" : "WIDE", narrow ? C_AMBER : C_DIM);
+    (void)x;
+}
+/* ---- N45 single view: the active side on the whole screen ---- */
+static void g_text_big(const struct font *f, int x, int top, const char *s, unsigned n, u16 fg, int sx, int sy)
+{
+    for (; n--; ++s, x += f->w * sx) {
+        unsigned c = (u8)*s, idx = (c < 0x20 || c > 0x7f) ? '?' - 0x20 : c - 0x20; int row, col;
+        const u8 *g = f->bits + idx * f->h * f->stride;
+        for (row = 0; row < f->h; ++row) {
+            if (top + (row + 1) * sy <= sy0 || top + row * sy >= sy0 + STRIP_H) continue;
+            for (col = 0; col < f->w; ++col)
+                if (g[row * f->stride + (col >> 3)] & (0x80 >> (col & 7))) g_fill(x + col * sx, top + row * sy, sx, sy, fg);
+        }
+    }
+}
+static void big_center(const struct font *f, int top, const char *s, unsigned n, u16 fg, int sx, int sy)
+{
+    g_text_big(f, (128 - (int)n * f->w * sx) / 2, top, s, n, fg, sx, sy);
+}
+#define SINGLE_MID 61                       /* middle of the space between the label and the mode line */
+/* A name as large as fits: 7 letters a line, on two lines if it has a space in the right place; else smaller letters. */
+static void draw_big_name(const char *s, u16 fg)
+{
+    unsigned n = strlen(s), k, at = 0;
+    if (n <= 7) { big_center(&F9, SINGLE_MID - 17, s, n, fg, 2, 2); return; }
+    for (k = 1; k + 1 < n; ++k)
+        if (s[k] == ' ' && k <= 7 && n - k - 1 <= 7 && (!at || (k > n - k - 1 ? k : n - k - 1) < (at > n - at - 1 ? at : n - at - 1))) at = k;
+    if (at) { big_center(&F9, SINGLE_MID - 32, s, at, fg, 2, 2); big_center(&F9, SINGLE_MID - 3, s + at + 1, n - at - 1, fg, 2, 2); return; }
+    if (n <= 10) big_center(&F6, SINGLE_MID - 12, s, n, fg, 2, 3);
+    else big_center(&F5, SINGLE_MID - 11, s, n, fg, 2, 3);
+}
+/* "146.520" with the last two digits small, or a VFO entry "146.5--". */
+static void draw_big_freq(const char *six, const char *tail, u16 fg)
+{
+    g_text_big(&F9, 1, SINGLE_MID - 17, six, 3, fg, 2, 2);
+    g_fill(56, SINGLE_MID - 17 + 24, 4, 4, fg);
+    g_text_big(&F9, 61, SINGLE_MID - 17, six + 3, 3, fg, 2, 2);
+    if (tail) g_text(&F6, 115, SINGLE_MID - 17 + 6 + F6.base, tail, fg);
+}
+static void draw_single(void)
+{
+    unsigned i = vfo_sel; bool chan = mr_mode, named = chan && ch.name[0] && ch_disp != 0;
+    u32 hz = chan ? (radio.transmitting ? ch.tx_hz : ch.rx_hz) : (radio.transmitting ? vfo_tx_hz(i) : vfo_hz[i]);
+    int base1 = BAND_TOP0 + F6.base + 3;
+    char b[24], o[16];
+    if (radio.transmitting) g_text(&F6, MARGIN, base1, "TX", C_ALERT);
+    else if (radio.audible || radio.monitor) g_text(&F6, MARGIN, base1, "RX", C_GREEN);
+    if (chan && entry_len) { snprintf(b, sizeof(b), "M%s%s", entry, &"---"[entry_len]); g_text(&F6, LABEL_X, base1, b, C_AMBER); }
+    else {
+        if (chan) snprintf(b, sizeof(b), "M%03u", mr_index + 1u); else snprintf(b, sizeof(b), "VFO %c", i ? 'B' : 'A');
+        g_text(&F6, LABEL_X, base1, b, C_BLUE);
+    }
+    snprintf(o, sizeof(o), "%u.%04u", (unsigned)(hz / 1000000u), (unsigned)(hz / 100u % 10000u));
+    if (named && ch_disp == 2) g_text_right(&F6, 122, base1, o, C_WHITE);
+    if (!chan && entry_len) {
+        unsigned k;
+        for (k = 0; k < 6; ++k) b[k] = k < entry_len ? entry[k] : '-';
+        draw_big_freq(b, 0, C_AMBER);
+    } else if (named) draw_big_name(ch.name, C_WHITE);
+    else {
+        snprintf(b, sizeof(b), "%03u%03u", (unsigned)(hz / 1000000u), (unsigned)(hz / 1000u % 1000u));
+        snprintf(o, sizeof(o), "%02u", (unsigned)(hz / 10u % 100u));
+        draw_big_freq(b, o, C_WHITE);
+    }
+    draw_mode_line(i, &ch, chan, METER_RULE - 5);
+}
 static void draw_band(unsigned i, int top)
 {
     bool master = i == vfo_sel, tx_here = master && radio.transmitting, chan = master ? mr_mode : side_mr[i];
@@ -959,32 +1061,22 @@ static void draw_band(unsigned i, int top)
         g_text(&F9, x, base2, b, fg);
         g_text(&F6, x + text_w(&F9, b), base2 - F9.base + F6.base, o, fg);
     }
-    /* row 3: mode line FM / power / shift / tones / WIDE or NAR (N26: TX tone and shift) */
-    {
-        struct mini_rf_tone t = chan ? cp->tone : tone_at(vfo_tone[i]), tt = chan ? cp->txtone : tone_at(vfo_txtone[i]);
-        bool high = chan ? cp->power == 0 : tx_high, narrow = chan ? cp->narrow : vfo_narrow[i];
-        u32 rx = chan ? cp->rx_hz : vfo_hz[i], tx = chan ? cp->tx_hz : vfo_tx_hz(i);
-        bool dcs = t.kind == MINI_TONE_DCS_N || t.kind == MINI_TONE_DCS_I || tt.kind == MINI_TONE_DCS_N || tt.kind == MINI_TONE_DCS_I;
-        int x = MARGIN;
-        x = g_text(&F5, x, base3, "FM", C_DIM) + F5.w;
-        x = g_text(&F5, x, base3, high ? "HIGH" : "LOW", C_WHITE) + F5.w;
-        if (tx && tx != rx) x = g_text(&F5, x, base3, tx > rx ? "+" : "-", C_WHITE) + F5.w;
-        if (t.kind != MINI_TONE_NONE || tt.kind != MINI_TONE_NONE)
-            x = g_text(&F5, x, base3, t.kind != MINI_TONE_NONE && tt.kind != MINI_TONE_NONE ? (dcs ? "DTCS" : "TSQL")
-                                      : t.kind != MINI_TONE_NONE ? (dcs ? "DTCS-R" : "TSQL-R") : (dcs ? "DCS-T" : "TONE"), C_BLUE) + F5.w;
-        if (chan && !cp->tx_hz) x = g_text(&F5, x, base3, "RXO", C_AMBER) + F5.w;
-        g_text_right(&F5, 122, base3, narrow ? "NAR" : "WIDE", narrow ? C_AMBER : C_DIM);
-        (void)x;
-    }
+    draw_mode_line(i, cp, chan, base3);
 }
 /* ---- battery (N36): as stock V0.04 ----
  * PB3 = the battery divider, ADC channel AD_CH_PB3 (stock fn_01e4695a sets PB3 analog; fn_01e46a00 reads it >> 2).
  * Stock fn_01e46dfa compares that 8-bit value with six thresholds from the calibration at NOR 0xF200 (fn at 0x01E4750E;
- * defaults if 0 or 0xFF). This radio's: 140 145 155 165 183 205. Here: 5 bars above the highest down to 0 bars at the
- * lowest; below it = critical. Sampled every 0.5 s except while transmitting and 1.5 s after (the voltage sags under
- * load), smoothed, and a new bar count has to hold for 4 samples. */
+ * defaults if 0 or 0xFF). This radio's: 140 145 155 165 183 205. Sampled every 0.5 s except while transmitting and
+ * 1.5 s after (the voltage sags under load), smoothed, and a new bar count has to hold for 4 samples.
+ * N40 (GitHub issues 1, 4, 5: a full pack showed 3 of 5 bars):
+ * - Scale. The ADC measures against VDDIO. Stock sets it to 3.0 V (0x01E4BDDC), the SDK board config here to 3.4 V, so
+ *   our result is lower for the same battery. Two users' multimeters: 8.27 V = 174 and 8.30 V = 175, 47.5 mV a step;
+ *   stock's step is 43.5 mV (its voltage screen: value * 435 / 10000). So x 1.09 gives stock's units.
+ * - Levels. Stock's full icon is "above the 5th threshold" (183 = 8.0 V). The 6th (205 = 8.9 V) is above any charged
+ *   pack; N36-N39 asked for it for the 5th bar. Now 1 bar from the 1st threshold up to 5 bars above the 5th, and below
+ *   the 1st (6.1 V) = critical. The 6th isn't used. */
 static u8 bat_th[6] = {140, 145, 155, 165, 183, 205};
-static u16 bat_raw, bat_avg16;           /* last 8-bit sample, smoothed x16 */
+static u16 bat_raw, bat_avg16;           /* last sample in stock's 8-bit units, smoothed x16 */
 static u8 bat_level = 0xff, bat_pending = 0xff, bat_pending_n; /* 0..5 bars, 6 = critical; 0xff = not measured */
 static u32 bat_next_ms, bat_note_ms, bat_tx_ms;
 static bool bat_blink;
@@ -1005,20 +1097,29 @@ static void battery_init(void)
 static u8 battery_bars(unsigned v)
 {
     int k;
-    for (k = 5; k >= 1; --k) if (v > bat_th[k]) return (u8)k;
-    return v >= bat_th[0] ? 0 : 6;          /* 6 = below the lowest threshold: critical */
+    for (k = 4; k >= 1; --k) if (v > bat_th[k]) return (u8)(k + 1);
+    return v >= bat_th[0] ? 1 : 6;          /* 6 = below the lowest threshold: critical */
 }
+/* 10-bit ADC result -> stock's 8-bit units x 16: / 4 (the >> 2) * 16 * 1.09. Never above 255 units. */
+static u16 battery_units16(unsigned adc10)
+{
+    unsigned v = adc10 * 436u / 100u;
+    return (u16)(v > 255u * 16u ? 255u * 16u : v);
+}
+static unsigned battery_mv(void) { return bat_avg16 * 435u / 160u; }
 static void battery_service(void)
 {
     u32 now = jiffies_msec();
+    u16 now16;
     u8 lv;
     if (radio.transmitting) { bat_tx_ms = now; return; }
     if ((int)(now - bat_next_ms) < 0 || now - bat_tx_ms < 1500) return;
     bat_next_ms = now + 500;
-    bat_raw = (u16)(adc_get_value(AD_CH_PB3) >> 2);
+    now16 = battery_units16(adc_get_value(AD_CH_PB3));
+    bat_raw = now16 / 16u;
     if (bat_raw == 0) return;                /* not sampled yet */
-    if (!bat_avg16) bat_avg16 = (u16)(bat_raw * 16);
-    else bat_avg16 = (u16)(bat_avg16 + ((int)(bat_raw * 16) - (int)bat_avg16) / 8);
+    if (!bat_avg16) bat_avg16 = now16;
+    else bat_avg16 = (u16)(bat_avg16 + ((int)now16 - (int)bat_avg16) / 8);
     lv = battery_bars(bat_avg16 / 16u);
     if (bat_level == 0xff) bat_level = lv;
     else if (lv != bat_level) {
@@ -1062,9 +1163,12 @@ static void draw_standby(void)
     g_text_right(&F5, 100, F5.base + 2, mode_short(), C_BLUE);   /* N36: left of the battery */
     draw_battery();
     g_fill(0, ST_STATUS_H, 128, 1, C_BLUE);
-    draw_band(0, BAND_TOP0);
-    g_fill(0, BAND_TOP1 - 1, 128, 1, C_HAIR);
-    draw_band(1, BAND_TOP1);
+    if (view_single) draw_single();
+    else {
+        draw_band(0, BAND_TOP0);
+        g_fill(0, BAND_TOP1 - 1, 128, 1, C_HAIR);
+        draw_band(1, BAND_TOP1);
+    }
     g_fill(MARGIN, METER_RULE, 128 - 2 * MARGIN, 1, C_HAIR);
     /* meter: S-meter (13 segments) or TX power */
     {
@@ -1119,7 +1223,7 @@ static void screen_sig(unsigned r, char *s, unsigned n)
                      scanning * 4 + scan_phase * 2 + scan_up,
                      radio.transmitting ? (unsigned long)tx_elapsed_s() : (unsigned long)(bat_level * 2u + (bat_level == 6 && bat_blink)) + 1000ul); break;
     case 1: case 2: {
-        unsigned i = r - 1;
+        unsigned i = view_single ? vfo_sel : r - 1;           /* N45: one side over both regions */
         snprintf(s, n, "%u%u%u%u%lu%lu%u%u%u%s|%s|%u%u%u%u%s", scr, vfo_sel, mr_mode, mr_index, (unsigned long)vfo_hz[i],
                  (unsigned long)(mr_mode ? ch.rx_hz : 0), vfo_tone[i], tx_high, radio.transmitting * 2 + (radio.audible || radio.monitor),
                  entry, ov ? notice : "", ch.tone.kind, ch.power, ch.tx_hz != 0, entry_len, ch.name);
@@ -1266,8 +1370,10 @@ static void scan_hop(void)
             if (!mini_rf_hop(&radio, ch.rx_hz)) tune_channel();
         }
     } else {
-        u32 hz = vfo_hz[vfo_sel], lo = hz < 300000000u ? 136000000u : 400000000u, hi = lo == 136000000u ? 174000000u : 520000000u;
-        u32 step = steps_hz[step_idx];
+        u32 hz = vfo_hz[vfo_sel], step = steps_hz[step_idx], lo, hi;
+        if (mini_rf_is_air(hz)) { lo = 108000000u; hi = 136000000u - step; }     /* N40: the scan stays in the airband */
+        else if (hz < 300000000u) { lo = 136000000u; hi = 174000000u; }
+        else { lo = 400000000u; hi = 520000000u; }
         if (hz < lo || hz > hi) hz = lo;
         if (scan_up) hz = hz + step > hi ? lo : hz + step; else hz = hz < lo + step ? hi : hz - step;
         vfo_hz[vfo_sel] = hz;
@@ -1297,7 +1403,7 @@ static void scan_service(void)
     if (scr != SCR_STANDBY) { scanning = false; return; }   /* an app (PTT-A) owns the audio now */
     if (radio.transmitting) { scan_stop(0); return; }
     mini_rf_poll(&radio);
-    open = (radio.status & 2) && (radio.rx_tone.kind == MINI_TONE_NONE || radio.tone_matched);
+    open = (radio.status & 2) && (radio.rx_tone.kind == MINI_TONE_NONE || radio.tone_matched || mini_rf_is_air(radio.frequency_hz));
     if (scan_phase == 0) {
         if ((int)(now - scan_until) < 0) return;
         if (open) {
@@ -1395,7 +1501,8 @@ static void key_action(u8 key)
     } else if (key == K_MENU) {
         scr = SCR_LAUNCH;
     } else if (key == K_AB) {
-        side_switch();
+        if (view_single) set_notice("A/B LOCKED");           /* N45 */
+        else side_switch();
     } else if (key == K_VFO_MR) {
         if (mr_mode) { mr_mode = false; tune_vfo(vfo_hz[vfo_sel]); }
         else enter_mr();
@@ -1417,8 +1524,8 @@ static void key_action(u8 key)
             u32 step = steps_hz[step_idx], hz = radio.frequency_hz;
             hz = key == K_UP ? hz + step : hz - step;
             if (radio.frequency_hz < 200000000) {
-                if (hz > 174000000) hz = 136000000;
-                if (hz < 136000000) hz = 174000000;
+                if (hz > 174000000) hz = 108000000;   /* N40: 108-174 MHz (AM airband, then FM) */
+                if (hz < 108000000) hz = 174000000;
             } else {
                 if (hz > 520000000) hz = 400000000;
                 if (hz < 400000000) hz = 520000000;
@@ -1562,7 +1669,7 @@ static void settings_defaults(void)
     vfo_offset_khz[0] = 600; vfo_offset_khz[1] = 5000;
     tx_high = false; beep_mode = 1; radio.beep_style = 1; tot_level = 8; step_idx = 1;
     mic_gain = 0; tx_inhibit = false; ste_on = false; scan_mode = 1; ch_disp = 2; roger_mode = 0; rptrl = 0;
-    light_mode = 2; autolock = 0; kf_side_sh = KF_POWER; kf_side_lg = KF_LIGHT; kf_ptta = KF_TEXT; kf_band_sh = KF_MODE;
+    light_mode = 2; autolock = 0; view_single = false; kf_side_sh = KF_POWER; kf_side_lg = KF_LIGHT; kf_ptta = KF_TEXT; kf_band_sh = KF_MODE;
     kf_band_lg = KF_NONE; flock = 0; boot_logo = true; boot_snd = true;
     mini_rf_set_squelch(&radio, 3);
     tune_vfo(vfo_hz[0]);
@@ -1613,12 +1720,26 @@ static void tx_end(const char *why)
     if (why) { tx_notice = why; set_notice(why); tx_hold = true; }
     screen();
 }
+/* N44: a real press pulls the line nearly to ground; a plug sliding in only part of the way. Measured on radio 3 (user,
+ * N42-N44 test page, 0-1023 = 0-3.4 V): PTT-B 12, PTT-B with a headset in 108, headset going in 276. Halfway between the last two. */
+#define PTT_LEVEL 190u
+/* N43: PTT-B (PA12) is also the headset jack's PTT contact and the cable's data line, and a plug sliding in or out shorts it
+ * for a moment (N41 keyed up after two low readings, 20-40 ms). A press counts after 200 ms low with no high reading in
+ * between, at a press voltage throughout (N44), and at least 6 readings, so a slow pass of the main loop can't stand in for time. A release counts at once. */
+#define PTT_HOLD_MS 200u
+#define PTT_HOLD_READS 6
 static void ptt_service(void)
 {
     static u8 ptt_count;
+    static u32 low_since;
+    bool held, press;
     bool ptt = !gpio_read(IO_PORTA_12);           /* PTT-B transmits; PTT-A opens TEXT (N14) */
-    if (scr == SCR_APP) return;                   /* an app keys the transmitter itself */
-    ptt_count = ptt ? (ptt_count < 3 ? ptt_count + 1 : 3) : 0;
+    if (scr == SCR_APP) { ptt_count = 0; return; }   /* an app keys the transmitter itself */
+    press = ptt && adc_get_value(AD_CH_PA12) <= PTT_LEVEL;   /* only to start: RF can disturb the reading while keyed */
+    if (!press) ptt_count = 0;
+    else if (!ptt_count) { ptt_count = 1; low_since = jiffies_msec(); }
+    else if (ptt_count < PTT_HOLD_READS) ++ptt_count;
+    held = ptt_count >= PTT_HOLD_READS && jiffies_msec() - low_since >= PTT_HOLD_MS;
     if (radio.transmitting) {
         if (!ptt || update_pending) { tx_end(update_pending ? "UPDATING" : 0); return; }
         if (tot_level && jiffies_msec() - tx_start_ms >= tot_level * 15000u) { tx_end("TIME OUT"); return; }
@@ -1630,8 +1751,9 @@ static void ptt_service(void)
         tx_notice = 0;
         return;
     }
+    if (!held) return;
     if (scanning) scan_stop(0);                   /* N23: PTT ends a scan and talks on the current frequency */
-    if (ptt_count < 2 || tx_hold || entry_len || update_pending) return;
+    if (tx_hold || entry_len || update_pending) return;
     if (scr != SCR_STANDBY) { scr = SCR_STANDBY; settings_ui_reset(); screen_full(); }
     {
         u32 hz = mr_mode ? ch.tx_hz : vfo_tx_hz(vfo_sel);
@@ -1639,7 +1761,8 @@ static void ptt_service(void)
         u8 target;
         tx_hold = true;                                   /* until released, unless keyed below */
         if (tx_inhibit) { tx_notice = "TX INHIBITED"; set_notice(tx_notice); screen(); return; }
-        if (!hz) { tx_notice = "RX ONLY"; set_notice(tx_notice); screen(); return; }
+        if (!hz || mini_rf_is_air(radio.frequency_hz)) { tx_notice = "RX ONLY";   /* N40: airband, whatever the offset */
+            set_notice(tx_notice); screen(); return; }
         if (!((hz >= 136000000u && hz <= 174000000u) || (hz >= 400000000u && hz <= 480000000u)) || !flock_allows(hz)) {
             tx_notice = "TX NOT ALLOWED"; set_notice(tx_notice); screen(); return;
         }
@@ -1650,7 +1773,7 @@ static void ptt_service(void)
         tx_rx_hz = radio.frequency_hz;
         if (radio.monitor) mini_rf_monitor(&radio, false);
         radio.tx_tone = mr_mode ? ch.txtone : tone_at(vfo_txtone[vfo_sel]);
-        if (!mini_rf_tx_on(&radio, hz, target, high ? 0xff : 0xd7, mic_gain ? (u8)(mic_gain - 1) : mic_cal)) {
+        if (!mini_rf_tx_on(&radio, hz, target, high ? 0xff : 0xd7, mic_value())) {
             ++tx_aborts;
             tune(tx_rx_hz);
             tx_notice = "TX REFUSED"; set_notice(tx_notice);
@@ -1888,7 +2011,7 @@ static bool api_nor_write(u32 addr, const void *buf, u32 len)
 }
 static bool api_nor_erase_sector(u32 addr) { return nor_erase_app(addr); }
 /* N22: the channel the apps hand back (5RM save_master_vfo / save_master_subaudio). The standby radio only receives
- * 136-174 / 400-520 MHz, so anything else is refused with a notice rather than left untunable. */
+ * 108-174 / 400-520 MHz, so anything else is refused with a notice rather than left untunable. */
 static const char *app_exit_notice;
 static void api_save_master_vfo(u32 hz, u16 code)
 {
@@ -2401,10 +2524,12 @@ void mini_app_main(void)
     native_chip = radio.chip_id;
     load_calibration();
     battery_init();
+    adc_add_sample_ch(AD_CH_PA12);           /* N44: the PTT line's voltage */
     set_have = settings_scan(set_saved);
     if (set_have) settings_apply(set_saved);
     ext_have = ext_scan(ext_saved);          /* N26 */
     if (ext_have) ext_apply(ext_saved);
+    id_load();                               /* N41 */
     bands_load();
     if (side_mr[vfo_sel ^ 1] && !channel_load(side_ch[vfo_sel ^ 1], &ch_other)) side_mr[vfo_sel ^ 1] = false;
     if (mr_mode && channel_load(mr_index, &ch)) tune_channel();
@@ -2482,7 +2607,7 @@ void mini_app_main(void)
         if (scr == SCR_APP) app_service();
         else if (!(ticks++ % 10)) {
             rx_status();
-            if (!radio.transmitting) { settings_tick(false); ext_tick(false); }
+            if (!radio.transmitting) { settings_tick(false); ext_tick(false); id_tick(); }
             screen();
         }
         if (gpio_read(IO_PORTB_11)) {
@@ -2490,6 +2615,7 @@ void mini_app_main(void)
             flashlight(false);
             settings_tick(true);           /* power latch still held: flush any unsaved change */
             ext_tick(true);
+            id_tick();
             mini_rf_stop(&radio);
             put(LCD_LIGHT, 0); put(IO_PORTB_10, 0);
             for (;;) os_time_dly(10);

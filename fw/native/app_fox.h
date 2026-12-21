@@ -16,8 +16,6 @@
 #define FX_STRONG_RAW 140
 #define FX_BAR_RAW_MIN 40u
 #define FX_BAR_RAW_SPAN 100u
-#define FX_AM_LOW_HZ 108000000u
-#define FX_AM_HIGH_HZ 136000000u
 #define FX_RX_MIN_HZ 18000000u
 #define FX_RX_MAX_HZ 660000000u
 #define FX_FREQ_DIGITS 6
@@ -66,7 +64,7 @@ static void fx_measure_floor(void)
 }
 static void fx_tune(void)
 {
-    bool am = fx.hz >= FX_AM_LOW_HZ && fx.hz <= FX_AM_HIGH_HZ;
+    bool am = mini_rf_is_air(fx.hz);
     api_set_modulation(am ? 1 : 0);
     api_set_rx_freq(fx.hz);
     api_set_bandwidth(fx.wide);

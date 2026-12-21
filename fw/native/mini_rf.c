@@ -10,12 +10,14 @@
 #include <string.h>
 
 struct reg_value { uint8_t reg; uint16_t value; };
+/* REG 0x73: stock 0x6681 with bit 4 set = AFC off (N41, from the UV-5RM firmware, its issue 14): on FM the AFC pulled the
+ * receiver onto a strong carrier 12.5 kHz away, which then came through loud and clear, narrow or wide. */
 static const struct reg_value initial[] = {
     {0x37,0x9d1f}, {0x36,0x0022},
     {0x10,0x0318},{0x11,0x033a},{0x12,0x03db},{0x13,0x03de},
     {0x14,0x0210},{0x49,0x2a32},{0x7b,0x73dc},{0x17,0x7829},
     {0x1c,0x0422},{0x1d,0x2aab},{0x1e,0x4c58},{0x1f,0x1657},
-    {0x3e,0x94c6},{0x73,0x6681},{0x77,0x88ef},{0x28,0x0b40},
+    {0x3e,0x94c6},{0x73,0x6691},{0x77,0x88ef},{0x28,0x0b40},
     {0x29,0xaa00},{0x2a,0x6600},{0x2c,0x0022},{0x2f,0x9890},
     {0x53,0x2028},{0x7e,0x303e},{0x19,0x1041},{0x3a,0x9a7c},
     {0x46,0x6050},{0x4d,0xa015},{0x4e,0x5c10},{0x4f,0x2a28},
@@ -164,10 +166,17 @@ static void apply_tone(struct mini_rf *r, struct mini_rf_tone t)
         break;
     }
 }
+/* N40: no sub-audio on the main radio's airband: a receive tone left on the VFO is kept but not used there. */
+static struct mini_rf_tone rx_tone_used(const struct mini_rf *r)
+{
+    struct mini_rf_tone t = r->rx_tone;
+    if (r->am_applied && !r->wide_range) { t.kind = MINI_TONE_NONE; t.value = 0; }
+    return t;
+}
 static void apply_rx_tone(struct mini_rf *r)
 {
     r->tone_matched = false;
-    apply_tone(r, r->rx_tone);
+    apply_tone(r, rx_tone_used(r));
 }
 void mini_rf_set_rx_tone(struct mini_rf *r, struct mini_rf_tone t)
 {
@@ -178,30 +187,25 @@ void mini_rf_set_rx_tone(struct mini_rf *r, struct mini_rf_tone t)
 bool mini_rf_rx_range(const struct mini_rf *r, uint32_t hz)
 {
     if (r->wide_range) return hz >= 18000000u && hz <= 660000000u;
-    return (hz >= 136000000 && hz <= 174000000) || (hz >= 400000000 && hz <= 520000000);
+    return mini_rf_is_air(hz) || (hz >= 136000000 && hz <= 174000000) || (hz >= 400000000 && hz <= 520000000);
 }
-/* AM (5RM apply_modulation): AFC off (REG 0x73 bit 4) and the 8.46 kHz IF (REG 0x3D 0x2AAB); the Mini's own values
- * (stock 0x6681 / 0) are saved first and put back when AM ends. */
+/* AM: audio type 7 in REG 0x47 (audio()) with the AFC off, which N41 has in every mode; confirmed on the airband on this
+ * radio (N40). am_applied tells the quiet hop that the audio type would change. N40: the 5RM's IF (REG 0x3D 0x2AAB) is no longer written: neither stock nor
+ * that firmware changes REG 0x3D for AM on the Mini. */
 static void apply_modulation(struct mini_rf *r)
 {
-    if (r->am && !r->am_applied) {
-        r->saved_73 = r->io->read(0x73);
-        r->saved_3d = r->io->read(0x3d);
-        r->io->write(0x73, r->saved_73 | 0x0010);
-        r->io->write(0x3d, 0x2aab);
-        r->am_applied = true;
-    } else if (!r->am && r->am_applied) {
-        r->io->write(0x73, r->saved_73);
-        r->io->write(0x3d, r->saved_3d);
-        r->am_applied = false;
-    }
+    r->am_applied = r->am;
 }
+/* Stock wide FM. Narrow: N41 0x2048 (UV-5RM firmware): RF filter step 2 (bits 14:12); the old 0x4048 was step 4, wider
+ * than wide's step 3. */
+static void bandwidth(struct mini_rf *r) { r->io->write(0x43, r->narrow ? 0x2048 : 0x3028); }
 bool mini_rf_tune(struct mini_rf *r, uint32_t hz)
 {
     uint32_t word;
     if (r->transmitting) mini_rf_tx_off(r);
     if (!r->ready || !mini_rf_rx_range(r, hz)) return false;
     audio(r, false);
+    if (!r->wide_range) r->am = mini_rf_is_air(hz);   /* N40: main radio: the frequency decides (apps set r->am) */
     r->io->write(0x30, 0);
     path(r, false);
     r->io->band(hz >= 300000000);   /* N22: 300 MHz split = N21's 400 for 136-174/400-520 (350 band on UHF) */
@@ -211,7 +215,7 @@ bool mini_rf_tune(struct mini_rf *r, uint32_t hz)
     r->word = word;
     r->io->write(0x38, word);
     r->io->write(0x39, word >> 16);
-    r->io->write(0x43, r->narrow ? 0x4048 : 0x3028); /* stock wide FM; 5RM BANDWIDTH_NARROW */
+    bandwidth(r);
     apply_modulation(r);
     apply_rx_tone(r);
     path(r, true);
@@ -233,7 +237,7 @@ bool mini_rf_retune(struct mini_rf *r, uint32_t hz, int band_path)
     r->word = word;
     r->io->write(0x38, word);
     r->io->write(0x39, word >> 16);
-    r->io->write(0x43, r->narrow ? 0x4048 : 0x3028);
+    bandwidth(r);
     r->io->write(0x30, 0x0200);
     r->io->write(0x30, 0xbff1);
     r->frequency_hz = hz;
@@ -247,13 +251,14 @@ bool mini_rf_hop(struct mini_rf *r, uint32_t hz)
     uint32_t word;
     bool uhf = hz >= 300000000;
     if (!r->ready || r->transmitting || !r->frequency_hz || !mini_rf_rx_range(r, hz)) return false;
+    if (!r->wide_range && mini_rf_is_air(hz) != r->am_applied) return false;   /* N40: AM <-> FM needs the full tune */
     if (r->audible) audio(r, false);
     if (uhf != (r->frequency_hz >= 300000000)) { path(r, false); r->io->band(uhf); path(r, true); }
     word = mini_rf_word(r, hz);
     r->word = word;
     r->io->write(0x38, word);
     r->io->write(0x39, word >> 16);
-    r->io->write(0x43, r->narrow ? 0x4048 : 0x3028);
+    bandwidth(r);
     apply_rx_tone(r);
     r->io->write(0x30, 0x0200);
     r->io->write(0x30, 0xbff1);
@@ -265,18 +270,19 @@ bool mini_rf_hop(struct mini_rf *r, uint32_t hz)
 void mini_rf_poll(struct mini_rf *r)
 {
     bool open, tone_ok;
+    uint8_t tone = rx_tone_used(r).kind;
     if (!r->ready || !r->frequency_hz) return;
     if (r->transmitting) { r->state = r->io->read(0x30); return; }   /* speaker stays off while keyed */
     r->rssi = r->io->read(0x67) & 0x1ff;
     r->state = r->io->read(0x30);
     r->status = r->io->read(0x0c);
-    switch (r->rx_tone.kind) {
+    switch (tone) {
     case MINI_TONE_CTCSS: r->tone_matched = !!(r->status & 0x0400); break;
     case MINI_TONE_DCS_N: r->tone_matched = !!(r->status & 0x4000); break;
     case MINI_TONE_DCS_I: r->tone_matched = !!(r->status & 0x8000); break;
     default: r->tone_matched = false; break;
     }
-    tone_ok = r->rx_tone.kind == MINI_TONE_NONE || r->tone_matched;
+    tone_ok = tone == MINI_TONE_NONE || r->tone_matched;
     /* Level 0 = always open (as stock): REG 0x78 = 0 removes only the RSSI condition, not noise/glitch. */
     open = r->monitor || r->squelch == 0 || ((r->status & 2) && tone_ok);
     if (r->hold_mute) open = false;

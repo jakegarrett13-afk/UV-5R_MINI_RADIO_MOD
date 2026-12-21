@@ -1,6 +1,6 @@
 """Offline: package an SDK-built app (sdk.elf) into a .ufw for radio 2, on the res-link layout.
 
-Usage: py -I make_app_ufw.py BASE_RESLINK.ufw SDK.elf OUT.ufw WORKDIR [DUMP_xip.bin]
+Usage: py -I make_app_ufw.py BASE_RESLINK.ufw SDK.elf OUT.ufw WORKDIR [DUMP_xip.bin] [full-chain]
 
 app.bin is made the way the SDK's post-build does it (cpu/br23/tools/download.c, standard case):
   .text .data .data_code, then the overlays .overlay_aec/_wav/_ape/_flac/_m4a/_amr/_dts/_fm/_mp3/_wma (aec, fm, mp3
@@ -13,6 +13,13 @@ filled with 0xFF; the app.bin entry (SoC 0x4020) gets the new size and data CRC;
 0x77E4C (chain -> V0.05's resources at 0x7BE4C) and gets a new data CRC over [0x4020, 0x7BE4C). The VM / PRCT /
 BTIF entries, the tone header and table at 0x7BE4C, uboot, isd_config and ota.bin are untouched. Then: re-encrypt,
 container CRCs, a check that only the app area changed, and (with the dump) the whole chain on the composed flash.
+
+N40, end of the chain: after writing, the radio's loader checks a chain of entries: app_area_head, then the factory
+resources tone, cfg_tool.bin and eq_cfg_hw.bin. Those lie above 0x7C000, where a cable update never writes. On some V0.05
+radios they don't match, so the loader refuses every good update with 0x88 and the radio stays dark (GitHub issue 6;
+Open-UV5R-Mini issue 51, where this same change brought such radios back). So app_area_head is marked as the last entry
+(index 1 at SoC 0x400E, header CRC at 0x4000): the loader then checks everything the update wrote, and nothing else. The
+resources themselves are untouched. 'full-chain' builds as N39 and before (index 0).
 Writes WORKDIR/app.bin and WORKDIR/verify/flash_dec.bin + flash.bin for emu_verify.
 """
 import hashlib
@@ -27,7 +34,8 @@ ENTRY = 0x01E00100
 VA0 = 0x01E00000
 
 base_path, elf_path, out_path, work = sys.argv[1:5]
-dump_path = sys.argv[5] if len(sys.argv) > 5 else None
+full_chain = 'full-chain' in sys.argv[5:]
+dump_path = next((a for a in sys.argv[5:] if a != 'full-chain'), None)
 os.makedirs(work, exist_ok=True)
 
 
@@ -137,6 +145,8 @@ struct.pack_into("<I", plain, P(APP_HDR) + 8, len(app))
 struct.pack_into("<H", plain, P(APP_HDR) + 2, crc16(plain[P(APP_DATA):P(APP_DATA) + len(app)]))
 struct.pack_into("<H", plain, P(APP_HDR), crc16(plain[P(APP_HDR) + 2:P(APP_HDR) + 32]))
 struct.pack_into("<H", plain, P(AREA) + 2, crc16(plain[P(AREA) + 32:P(TONE)]))
+assert struct.unpack_from("<H", plain, P(AREA) + 14)[0] == 0, "base image: app_area_head is not a chained entry"
+struct.pack_into("<H", plain, P(AREA) + 14, 0 if full_chain else 1)          # N40: 1 = last entry
 struct.pack_into("<H", plain, P(AREA), crc16(plain[P(AREA) + 2:P(AREA) + 32]))
 assert plain[P(0x4040):P(APP_DATA)] == old[P(0x4040):P(APP_DATA)], "VM/PRCT/BTIF entries changed"
 assert plain[P(APP_END):] == old[P(APP_END):], "bytes at/after 0x7BE1C changed"
@@ -163,7 +173,7 @@ if dump_path:
         if idx:
             break
         ent += size
-    assert walked == ["app_area_head", "tone", "cfg_tool.bin", "eq_cfg_hw.bin"], walked
+    assert walked == (["app_area_head", "tone", "cfg_tool.bin", "eq_cfg_hw.bin"] if full_chain else ["app_area_head"]), walked
     print("chain OK:", " -> ".join(walked))
     vd = os.path.join(work, "verify")
     os.makedirs(vd, exist_ok=True)

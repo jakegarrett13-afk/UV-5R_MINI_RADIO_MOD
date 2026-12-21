@@ -138,6 +138,7 @@ static struct text_state {
     u8 n_sync, n_ok, n_bad, n_tx, n_delivered, n_reply_seen;   /* N16 diagnostics */
     int rx_off;                                                  /* N37: receive offset in use, Hz */
     u32 unkey_at; u16 carr_ms, sync_ms; bool window;            /* N38: reply-window timing after our unkey */
+    u8 sig[2 + DEV_ID_MAX], sig_len;                             /* N41: " -NAME" from SETTINGS > SYSTEM > DEVICE ID */
 } ts;
 
 /* N37: receive-offset hunt. The other radio's carrier sits a few hundred Hz off ours (FREQ ERR: -430 / -470 Hz with
@@ -297,9 +298,10 @@ static bool start_send(const u8 *text, unsigned n)
 {
     int r;
     if (ts.pending) { t_set_notice("WAIT: STILL SENDING"); return false; }
-    if (n > MAX_LEN) n = MAX_LEN;
+    if (n > MAX_LEN - ts.sig_len) n = MAX_LEN - ts.sig_len;  /* N41: the message, then the device ID (5RM) */
     memcpy(ts.out, text, n);
-    ts.out_len = n;
+    memcpy(ts.out + n, ts.sig, ts.sig_len);
+    ts.out_len = n + ts.sig_len;
     ts.out_id = ts.next_id++;
     r = send_out();
     if (r == TX_SENT) {
@@ -307,7 +309,7 @@ static bool start_send(const u8 *text, unsigned n)
         ts.tries = 1;
         ts.retry_at = next_retry_at();
         ts.notice = 0; ts.notice_left = 0;
-        t_store(text, n, STATUS_SENDING, ts.out_id);
+        t_store(ts.out, ts.out_len, STATUS_SENDING, ts.out_id);
         ts.out_slot = (ts.log_head + LOG_SLOTS - 1) % LOG_SLOTS;
         return true;
     }
@@ -491,6 +493,7 @@ static void text_enter(void)
     memset(&ts, 0, sizeof(ts));
     ts.redraw_all = true;
     ts.tap_key = T_NO_KEY;
+    if (dev_id_len) { ts.sig[0] = ' '; ts.sig[1] = '-'; memcpy(ts.sig + 2, dev_id, dev_id_len); ts.sig_len = dev_id_len + 2; }
     ts.hz = api_get_master_freq();
     ts.wide = api_get_master_wide();
     api_set_tx_enabled(false);
@@ -562,7 +565,7 @@ static void type_digit(u8 digit)
         ts.tap_index = (ts.tap_index + 1) % len;
         ts.comp[ts.comp_len - 1] = set[ts.tap_index];
     } else {
-        if (ts.comp_len == MAX_LEN) { t_set_notice("MESSAGE FULL"); return; }
+        if (ts.comp_len + ts.sig_len >= MAX_LEN) { t_set_notice("MESSAGE FULL"); return; }
         ts.tap_index = 0;
         ts.comp[ts.comp_len++] = set[0];
     }
@@ -593,6 +596,7 @@ static void pick_key(u8 id)
         return;
     } else if (id == TK_POUND) {
         ts.comp_len = quick(ts.pick, ts.comp);
+        if (ts.comp_len > MAX_LEN - ts.sig_len) ts.comp_len = MAX_LEN - ts.sig_len;
         ts.tap_key = T_NO_KEY; ts.tap_left = 0;
         close_list();
         return;
@@ -722,7 +726,7 @@ static void draw_comp(void)
     if (ts.picking) return;
     if (ts.tap_key != T_NO_KEY && n > 0)
         t_text(2 + ((n - 1) % T_COLS) * 6, T_COMP_Y + 2 + ((n - 1) / T_COLS) * 10, ts.comp + n - 1, 1, T_WHITE, T_HILITE, T_F6);
-    if (n < MAX_LEN) t_texts(2 + (n % T_COLS) * 6, T_COMP_Y + 2 + (n / T_COLS) * 10, "_", T_GRAY, T_BLACK, T_F6);
+    if (n + ts.sig_len < MAX_LEN) t_texts(2 + (n % T_COLS) * 6, T_COMP_Y + 2 + (n / T_COLS) * 10, "_", T_GRAY, T_BLACK, T_F6);
 }
 static void draw_hint(void)
 {

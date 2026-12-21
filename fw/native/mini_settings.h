@@ -15,7 +15,11 @@ static bool vfo_narrow[2], vfo_busy[2];
 static u8 vfo_shift[2];                 /* 0 off, 1 +, 2 - */
 static u16 vfo_offset_khz[2] = {600, 5000};
 static u16 vfo_txtone[2];               /* index into tone_at (0 = none) */
-static u8 mic_gain;                     /* 0 = calibration value, 1..64 = REG 0x7D value 0..63 */
+/* N41 (user): the default is 55 instead of this radio's calibration value (35). 0 = that default, so radios that never
+ * changed the setting get it too; 1..64 = REG 0x7D value 0..63; 65 = the calibration value. TEXT always uses the latter. */
+#define MIC_DEFAULT 55u
+#define MIC_CAL 65
+static u8 mic_gain;
 static bool tx_inhibit, ste_on;
 static u8 scan_mode = 1;                /* 0 TIME, 1 CARRIER, 2 STOP (5RM ScanMd) */
 static u8 ch_disp = 2;                  /* 0 FREQ, 1 NAME, 2 NAME + FREQ */
@@ -23,6 +27,7 @@ static u8 roger_mode;                   /* 0 off, 1 ROGER, 2 COIN, 3 MORSE K, 4 
 static u8 rptrl;                        /* extra carrier after release, x 100 ms */
 static u8 light_mode = 2;               /* 0 always on, 5 / 10 / 20 / 30 / 60 s */
 static u8 autolock;                     /* 0 off, 10 / 30 / 60 s */
+static bool view_single;                /* N45: one side on the whole screen, A/B locked */
 enum { KF_NONE, KF_WN, KF_MONITOR, KF_MODE, KF_TEXT, KF_SCAN, KF_POWER, KF_LIGHT, KF_COUNT };
 static const char *const kf_name[KF_COUNT] = {"NONE", "W/N", "MONITOR", "MODE", "TEXT", "SCAN", "POWER", "LIGHT"};
 static u8 kf_side_sh = KF_POWER, kf_side_lg = KF_LIGHT, kf_ptta = KF_TEXT, kf_band_sh = KF_MODE, kf_band_lg = KF_NONE;
@@ -55,12 +60,13 @@ static u32 vfo_tx_hz(unsigned side)
     u32 hz = vfo_hz[side], off = (u32)vfo_offset_khz[side] * 1000u;
     return vfo_shift[side] == 1 ? hz + off : vfo_shift[side] == 2 ? (hz > off ? hz - off : 0) : hz;
 }
+static u8 mic_value(void) { return mic_gain == 0 ? MIC_DEFAULT : mic_gain == MIC_CAL ? mic_cal & 0x3f : mic_gain - 1; }
 static bool cur_narrow(void) { return mr_mode ? ch.narrow : vfo_narrow[vfo_sel]; }
 static bool cur_busy(void) { return mr_mode ? ch.busy : vfo_busy[vfo_sel]; }
 
 /* ---- MS2 record: magic[4], offset A/B kHz (u16), TX tone A/B (u16 index), flags (narrow A/B, busy A/B, TX inhibit,
  * STE), shift (A bits 0-1, B 2-3), mic, then +1-encoded bytes (0 = default) for scan mode, display, roger, tail,
- * light, auto lock, the five key functions, TX lock, boot screen; 2 reserved; CRC16 of bytes 0-29. ---- */
+ * light, auto lock, the five key functions, TX lock, boot screen, boot sound, view (N45); CRC16 of bytes 0-29. ---- */
 static const u8 ext_magic[4] = {'M', 'S', '2', 0};
 static u8 ext_saved[SET_SLOT];
 static bool ext_have;
@@ -78,7 +84,7 @@ static void ext_build(u8 *r)
     r[14] = mic_gain;
     r[15] = scan_mode + 1; r[16] = ch_disp + 1; r[17] = roger_mode + 1; r[18] = rptrl + 1; r[19] = light_mode + 1;
     r[20] = autolock + 1; r[21] = kf_side_sh + 1; r[22] = kf_side_lg + 1; r[23] = kf_ptta + 1; r[24] = kf_band_sh + 1;
-    r[25] = kf_band_lg + 1; r[26] = flock + 1; r[27] = boot_logo + 1; r[28] = boot_snd + 1;
+    r[25] = kf_band_lg + 1; r[26] = flock + 1; r[27] = boot_logo + 1; r[28] = boot_snd + 1; r[29] = view_single + 1;
     c = crc16_ccitt(r, 30); r[30] = (u8)c; r[31] = (u8)(c >> 8);
 }
 static void ext_apply(const u8 *r)
@@ -91,7 +97,7 @@ static void ext_apply(const u8 *r)
         vfo_shift[i] = (r[13] >> (2 * i)) & 3; if (vfo_shift[i] > 2) vfo_shift[i] = 0;
     }
     tx_inhibit = (r[12] >> 4) & 1; ste_on = (r[12] >> 5) & 1;
-    mic_gain = r[14] <= 64 ? r[14] : 0;
+    mic_gain = r[14] <= MIC_CAL ? r[14] : 0;
 #define EXT_GET(var, at, n) if (r[at] >= 1 && r[at] <= (n)) var = (u8)(r[at] - 1)
     EXT_GET(scan_mode, 15, 3); EXT_GET(ch_disp, 16, 3); EXT_GET(roger_mode, 17, 5); EXT_GET(rptrl, 18, 11);
     EXT_GET(light_mode, 19, 6); EXT_GET(autolock, 20, 4); EXT_GET(kf_side_sh, 21, KF_COUNT); EXT_GET(kf_side_lg, 22, KF_COUNT);
@@ -99,6 +105,7 @@ static void ext_apply(const u8 *r)
 #undef EXT_GET
     if (r[27] >= 1 && r[27] <= 2) boot_logo = r[27] == 2;
     if (r[28] >= 1 && r[28] <= 2) boot_snd = r[28] == 2;
+    view_single = r[29] == 2;                                 /* N45; 0 in older records = DUAL */
 }
 /* The newest valid MS2 record in the settings sector (settings_scan only looks at MS1). */
 static bool ext_scan(u8 *out)
@@ -110,6 +117,18 @@ static bool ext_scan(u8 *out)
         if (!memcmp(r, ext_magic, 4) && crc16_ccitt(r, 30) == (r[30] | (r[31] << 8))) { memcpy(out, r, SET_SLOT); found = true; }
     }
     return found;
+}
+/* Slot 0 must stay an MS1 record: with the sector full (or blank) write that one first; when full it erases the sector,
+ * and the MS2 / MS3 records are then written again by their ticks. */
+static bool store_room(void)
+{
+    u8 m[SET_SLOT];
+    if (set_next > 0 && set_next < SET_SLOTS) return true;
+    settings_build(m);
+    ext_have = false;
+    if (!settings_write(m)) return false;
+    memcpy(set_saved, m, SET_SLOT); set_have = true;
+    return true;
 }
 /* As settings_tick: after ~3 s unchanged, or now. Slot 0 must stay an MS1 record (settings_scan's ownership check), so
  * when the sector is full the MS1 record is written first (that erases), then this one. */
@@ -124,14 +143,41 @@ static void ext_tick(bool now)
     if (memcmp(r, pending, SET_SLOT)) { memcpy(pending, r, SET_SLOT); age = 0; }
     if (!now && ++age < 12) return;
     age = 0;
-    if (set_next >= SET_SLOTS || set_next == 0) {
-        u8 m[SET_SLOT];
-        settings_build(m);
-        if (!settings_write(m)) { ext_have = false; return; }
-        memcpy(set_saved, m, SET_SLOT); set_have = true;
-    }
+    if (!store_room()) return;
     if (settings_write(r)) { memcpy(ext_saved, r, SET_SLOT); ext_have = true; }
     else ext_have = false;
+}
+
+/* ---- N41 DEVICE ID (UV-5RM firmware): TEXT ends every message with " -NAME". The 5RM keeps it in a flash sector of its
+ * own; here it is an "MS3" record in the settings sector, which is known to be ours: magic[4], length, name[10], CRC16 of
+ * bytes 0-29. RESET doesn't touch it. ---- */
+static const u8 id_magic[4] = {'M', 'S', '3', 0};
+static unsigned id_erases;               /* set_erases when the record was written: an erase since then removed it */
+static bool id_have;                     /* the flash holds the current ID (or there is none to hold) */
+static void id_load(void)
+{
+    u8 r[SET_SLOT]; unsigned i, k;
+    dev_id_len = 0; id_have = true; id_erases = set_erases;
+    if (set_locked) return;
+    for (i = 0; i < SET_SLOTS; ++i) {
+        if (!nor_read(SET_SECTOR + i * SET_SLOT, r, SET_SLOT) || all_ff(r, SET_SLOT)) break;
+        if (memcmp(r, id_magic, 4) || crc16_ccitt(r, 30) != (r[30] | (r[31] << 8)) || r[4] > DEV_ID_MAX) continue;
+        dev_id_len = r[4];
+        for (k = 0; k < dev_id_len; ++k) dev_id[k] = r[5 + k] >= 0x20 && r[5 + k] < 0x7f ? r[5 + k] : '?';
+    }
+}
+/* Writes the record when it changed, or again after the sector was erased. */
+static void id_tick(void)
+{
+    u8 r[SET_SLOT]; u16 c;
+    if (set_locked || (id_have && (id_erases == set_erases || !dev_id_len))) return;
+    if (!store_room()) return;
+    memset(r, 0, SET_SLOT);
+    memcpy(r, id_magic, 4);
+    r[4] = dev_id_len; memcpy(r + 5, dev_id, dev_id_len);
+    c = crc16_ccitt(r, 30); r[30] = (u8)c; r[31] = (u8)(c >> 8);
+    id_have = settings_write(r);
+    id_erases = set_erases;
 }
 
 /* ---- channel edits: the loaded channel `ch` changes live; MENU writes it back to its slot ---- */
@@ -162,19 +208,19 @@ enum {
     IT_WN, IT_PWR, IT_RXT, IT_TXT, IT_SHIFT, IT_OFFSET, IT_BUSY, IT_SCANADD, IT_SAVECH, IT_DELCH,
     IT_SQL, IT_MIC, IT_STEP, IT_TOT, IT_TXINH, IT_SCANMD, IT_CHDISP,
     IT_BEEP, IT_ROGER, IT_STE, IT_RPTRL,
-    IT_LIGHT, IT_AUTOLK,
+    IT_VIEW, IT_LIGHT, IT_AUTOLK,
     IT_SIDE_SH, IT_SIDE_LG, IT_PTTA, IT_BAND_SH, IT_BAND_LG,
-    IT_FLOCK, IT_BOOT, IT_BOOTSND, IT_BATT, IT_FERR, IT_CHIP, IT_VER, IT_RESET, IT_COUNT
+    IT_DEVID, IT_FLOCK, IT_BOOT, IT_BOOTSND, IT_BATT, IT_FERR, IT_CHIP, IT_VER, IT_RESET, IT_COUNT
 };
 static const char *const it_label[IT_COUNT] = {
     "W/N", "PWR", "RX TONE", "TX TONE", "SHIFT", "OFFSET", "BUSY LOCK", "SCAN ADD", "SAVE AS CH", "DELETE CH",
     "SQL", "MIC GAIN", "STEP", "TOT", "TX INHIB", "SCAN MD", "CH DISP",
     "BEEP", "ROGER", "STE", "RPT TAIL",
-    "LIGHT", "AUTO LOCK",
+    "VIEW", "LIGHT", "AUTO LOCK",
     "SIDE-SH", "SIDE-LG", "PTT-A", "[-]-SH", "[-]-LG",
-    "TX LOCK", "BOOT SCR", "BOOT SND", "BATTERY", "FREQ ERR", "RF CHIP", "VERSION", "RESET",
+    "DEVICE ID", "TX LOCK", "BOOT SCR", "BOOT SND", "BATTERY", "FREQ ERR", "RF CHIP", "VERSION", "RESET",
 };
-static const u8 sg_first[SG_COUNT + 1] = {IT_WN, IT_SQL, IT_BEEP, IT_LIGHT, IT_SIDE_SH, IT_FLOCK, IT_COUNT};
+static const u8 sg_first[SG_COUNT + 1] = {IT_WN, IT_SQL, IT_BEEP, IT_VIEW, IT_SIDE_SH, IT_DEVID, IT_COUNT};
 static bool chan_item(unsigned it) { return it <= IT_SCANADD; }
 static unsigned sg_sel, it_sel;          /* group, item (absolute IT_*) */
 static bool in_items, it_edit, reset_armed;
@@ -186,6 +232,7 @@ static char save_name[13]; static unsigned save_name_len;
 static u8 tap_key = 0xff, tap_idx; static u32 tap_ms;
 static const char *const name_taps[10] = {" 0", "-/.1", "ABC2", "DEF3", "GHI4", "JKL5", "MNO6", "PQRS7", "TUV8", "WXYZ9"};
 static int it_snap;
+static u8 id_edit[DEV_ID_MAX]; static unsigned id_edit_len;   /* N41: the DEVICE ID being typed (saved by MENU) */
 static u8 off_digits[5]; static unsigned off_len;   /* OFFSET typed as DD.DDD MHz */
 static bool beep_demo2;
 /* Current value of an item as an int (tones: tone_at index). */
@@ -215,6 +262,7 @@ static int it_get(unsigned it)
     case IT_ROGER: return roger_mode;
     case IT_STE: return ste_on;
     case IT_RPTRL: return rptrl;
+    case IT_VIEW: return view_single;
     case IT_LIGHT: return light_mode;
     case IT_AUTOLK: return autolock;
     case IT_SIDE_SH: return kf_side_sh;
@@ -266,6 +314,7 @@ static void it_set(unsigned it, int v)
     case IT_ROGER: roger_mode = (u8)v; break;
     case IT_STE: ste_on = v; break;
     case IT_RPTRL: rptrl = (u8)v; break;
+    case IT_VIEW: view_single = v; break;
     case IT_LIGHT: light_mode = (u8)v; break;
     case IT_AUTOLK: autolock = (u8)v; break;
     case IT_SIDE_SH: kf_side_sh = (u8)v; break;
@@ -287,7 +336,7 @@ static void it_range(unsigned it, int *lo, int *hi, bool *wrap)
     case IT_SHIFT: *hi = 2; break;
     case IT_OFFSET: *hi = 65000; break;
     case IT_SQL: *hi = 9; break;
-    case IT_MIC: *hi = 64; break;
+    case IT_MIC: *hi = MIC_CAL; *wrap = true; break;
     case IT_STEP: *hi = 7; break;
     case IT_TOT: *hi = 40; break;
     case IT_SCANMD: case IT_CHDISP: *hi = 2; break;
@@ -330,7 +379,7 @@ static void it_value(unsigned it, char *b, unsigned n)
     case IT_SCANADD: snprintf(b, n, "%s", !mr_mode ? "N/A" : v ? "ON" : "OFF"); break;
     case IT_BUSY: case IT_TXINH: case IT_STE: snprintf(b, n, "%s", v ? "ON" : "OFF"); break;
     case IT_SQL: snprintf(b, n, "%d", v); break;
-    case IT_MIC: if (v) snprintf(b, n, "%d", v - 1); else snprintf(b, n, "CAL %u", mic_cal & 0x3f); break;
+    case IT_MIC: snprintf(b, n, "%s%u", v == 0 ? "STD " : v == MIC_CAL ? "CAL " : "", mic_value()); break;
     case IT_STEP: snprintf(b, n, "%u.%02uK", (unsigned)(steps_hz[v] / 1000), (unsigned)(steps_hz[v] % 1000 / 10)); break;
     case IT_TOT: if (v) snprintf(b, n, "%dS", v * 15); else snprintf(b, n, "OFF"); break;
     case IT_SCANMD: snprintf(b, n, "%s", scanmd_s[v]); break;
@@ -338,6 +387,7 @@ static void it_value(unsigned it, char *b, unsigned n)
     case IT_BEEP: if (v) snprintf(b, n, "%d", v); else snprintf(b, n, "OFF"); break;
     case IT_ROGER: snprintf(b, n, "%s", roger_s[v]); break;
     case IT_RPTRL: if (v) snprintf(b, n, "%dMS", v * 100); else snprintf(b, n, "OFF"); break;
+    case IT_VIEW: snprintf(b, n, "%s", v ? "SINGLE" : "DUAL"); break;
     case IT_LIGHT: if (v) snprintf(b, n, "%uS", light_s[v]); else snprintf(b, n, "ALWAYS"); break;
     case IT_AUTOLK: if (v) snprintf(b, n, "%uS", autolock_s[v]); else snprintf(b, n, "OFF"); break;
     case IT_SIDE_SH: case IT_SIDE_LG: case IT_PTTA: case IT_BAND_SH: case IT_BAND_LG: snprintf(b, n, "%s", kf_name[v]); break;
@@ -350,13 +400,22 @@ static void it_value(unsigned it, char *b, unsigned n)
         if (fe_state == 1) snprintf(b, n, "%c%dHZ", fe_hz < 0 ? '-' : '+', fe_hz < 0 ? -fe_hz : fe_hz);
         else snprintf(b, n, "%s", fe_state == 2 ? "NO SIGNAL" : fe_state == 3 ? "LISTENING" : "MENU=TEST");
         break;
-    case IT_BATT:                                       /* N36: bars and the smoothed 8-bit PB3 reading */
+    case IT_BATT: {                                     /* N40: bars and volts (N36-N39: the raw reading) */
+        unsigned dv = (battery_mv() + 50u) / 100u;
         if (bat_level == 0xff) snprintf(b, n, "--");
-        else if (bat_level == 6) snprintf(b, n, "LOW %u", bat_avg16 / 16u);
-        else snprintf(b, n, "%u/5 %u", bat_level, bat_avg16 / 16u);
+        else if (bat_level == 6) snprintf(b, n, "LOW %u.%uV", dv / 10u, dv % 10u);
+        else snprintf(b, n, "%u/5 %u.%uV", bat_level, dv / 10u, dv % 10u);
         break;
+    }
+    case IT_DEVID: {                                    /* N41 */
+        bool typing = it_edit && it_sel == IT_DEVID;
+        unsigned len = typing ? id_edit_len : dev_id_len;
+        if (!len && !typing) { snprintf(b, n, "OFF"); break; }
+        snprintf(b, n, "%.*s", (int)len, (const char *)(typing ? id_edit : dev_id));
+        break;
+    }
     case IT_CHIP: snprintf(b, n, "0x%04X", radio.chip_id); break;
-    case IT_VER: snprintf(b, n, "N39"); break;
+    case IT_VER: snprintf(b, n, "N45"); break;
     case IT_RESET: snprintf(b, n, "%s", reset_armed ? "SURE? MENU" : ""); break;
     default: b[0] = 0;
     }
@@ -495,6 +554,57 @@ static void draw_save(void)
         g_text(&F5, 4, 116 + F5.base, "MENU SAVE (NAME OPTIONAL)", C_DIM);
     }
 }
+/* N41 DEVICE ID typing: as TEXT, but the 5RM's key 1 for IDs is "-1". */
+static void id_key(u8 key)
+{
+    static const char *const set1 = "-1";
+    int d = key_digit(key);
+    name_tap_expire();
+    if (d >= 0) {
+        const char *set = d == 1 ? set1 : name_taps[d];
+        if (tap_key == (u8)d && id_edit_len) {
+            tap_idx = (u8)((tap_idx + 1) % strlen(set));
+            id_edit[id_edit_len - 1] = (u8)set[tap_idx];
+        } else if (id_edit_len < DEV_ID_MAX) {
+            tap_idx = 0;
+            id_edit[id_edit_len++] = (u8)set[0];
+        } else return;
+        tap_key = (u8)d; tap_ms = jiffies_msec();
+        return;
+    }
+    tap_key = 0xff;
+    if (key == K_EXIT) { if (id_edit_len) --id_edit_len; else it_edit = false; }   /* EXIT on an empty ID: keep the old one */
+    else if (key == K_MENU) {
+        while (id_edit_len && id_edit[id_edit_len - 1] == ' ') --id_edit_len;
+        if (id_edit_len != dev_id_len || memcmp(id_edit, dev_id, id_edit_len)) {
+            memcpy(dev_id, id_edit, id_edit_len); dev_id_len = (u8)id_edit_len;
+            id_have = false;
+            id_tick();
+        }
+        it_edit = false;
+    }
+}
+static const char *edit_text(void)
+{
+    static char b[DEV_ID_MAX + 1];
+    memcpy(b, id_edit, id_edit_len); b[id_edit_len] = 0;
+    return b;
+}
+/* The typed ID with its cursor box, over the plain selected row draw_list made. */
+static void draw_id_edit(void)
+{
+    unsigned sel = it_sel - sg_first[sg_sel], cells, cur;
+    int x, y = (int)(1 + sel) * MENU_ROW;                 /* DEVICE ID is the first item: never scrolled */
+    char c[2] = {0, 0};
+    name_tap_expire();
+    cur = tap_key != 0xff || id_edit_len == DEV_ID_MAX ? id_edit_len - 1 : id_edit_len;
+    cells = cur + 1 > id_edit_len ? cur + 1 : id_edit_len;
+    x = 124 - (int)cells * F6.w;
+    g_fill(x - 2, y, 128 - x + 2, MENU_ROW, C_BLUE);
+    g_text(&F6, x, y + F6.base + 2, edit_text(), C_WHITE);
+    g_fill(x + (int)cur * F6.w - 1, y + 1, F6.w + 1, MENU_ROW - 2, C_WHITE);
+    if (cur < id_edit_len) { c[0] = (char)id_edit[cur]; g_text(&F6, x + (int)cur * F6.w, y + F6.base + 2, c, C_BLUE); }
+}
 static void sg_label(unsigned i, char *b, unsigned n) { snprintf(b, n, "%s", sg_name[i]); }
 static void it_label_at(unsigned i, char *b, unsigned n) { snprintf(b, n, "%s", it_label[sg_first[sg_sel] + i]); }
 static void it_value_at(unsigned i, char *b, unsigned n) { it_value(sg_first[sg_sel] + i, b, n); }
@@ -503,7 +613,8 @@ static void draw_settings(void)
     if (save_stage) { draw_save(); return; }
     if (!in_items) { draw_list("SETTINGS", SG_COUNT, sg_sel, false, sg_label, 0); return; }
     draw_list(sg_sel == SG_CHAN ? (mr_mode ? "THIS CHANNEL" : (vfo_sel ? "VFO B" : "VFO A")) : sg_name[sg_sel],
-              (unsigned)(sg_first[sg_sel + 1] - sg_first[sg_sel]), it_sel - sg_first[sg_sel], it_edit, it_label_at, it_value_at);
+              (unsigned)(sg_first[sg_sel + 1] - sg_first[sg_sel]), it_sel - sg_first[sg_sel], it_edit && it_sel != IT_DEVID, it_label_at, it_value_at);
+    if (it_edit && it_sel == IT_DEVID) draw_id_edit();
 }
 static void settings_open(void) { in_items = false; it_edit = false; reset_armed = false; save_stage = 0; scr = SCR_MENU; }
 static void settings_ui_reset(void) { it_edit = false; reset_armed = false; save_stage = 0; }
@@ -530,11 +641,13 @@ static bool settings_key(u8 key)
             if (it_sel == IT_FERR) freq_error_measure();
             else if (it_sel == IT_RESET || (it_sel == IT_DELCH && mr_mode)) reset_armed = it_edit = true;
             else if (it_sel == IT_SAVECH) { if (!mr_mode) save_start(); }
+            else if (it_sel == IT_DEVID) { memcpy(id_edit, dev_id, dev_id_len); id_edit_len = dev_id_len; tap_key = 0xff; it_edit = true; }
             else if (!it_readonly(it_sel)) { it_snap = it_get(it_sel); it_edit = true; off_len = 0; }
         }
         return true;
     }
     /* editing */
+    if (it_sel == IT_DEVID) { id_key(key); return true; }
     if (it_sel == IT_RESET || it_sel == IT_DELCH) {
         it_edit = reset_armed = false;
         if (key == K_MENU) {

@@ -411,7 +411,7 @@ function bcdBytes(v10hz) {
   return [s.slice(6, 8), s.slice(4, 6), s.slice(2, 4), s.slice(0, 2)].map(p => parseInt(p, 16));
 }
 const fromBcd = (b, o) => { let v = 0; for (let i = 3; i >= 0; i--) v = v * 100 + (b[o + i] >> 4) * 10 + (b[o + i] & 15); return v; };
-const isAirband = mhz => { const v = to10Hz(mhz); return v >= 10800000 && v <= 13600000; };
+const isAirband = mhz => { const v = to10Hz(mhz); return v >= 10800000 && v < 13600000; };
 
 function encode(c) {
   const b = new Uint8Array(REC).fill(0xFF);
@@ -454,7 +454,7 @@ function decode(t, n) {
     num: n + 1, name: String.fromCharCode(...nameBytes), freq: mhz(rx),
     duplex: rxOnly ? "off" : tx === rx ? "" : tx > rx ? "+" : "-", offset: mhz(rxOnly ? 0 : Math.abs(tx - rx)),
     rxc: r[8] | r[9] << 8, txc: r[10] | r[11] << 8,
-    mode: rx >= 10800000 && rx <= 13600000 ? "AM" : r[15] & 0x40 ? "NFM" : "FM",
+    mode: rx >= 10800000 && rx < 13600000 ? "AM" : r[15] & 0x40 ? "NFM" : "FM",
     skip: r[15] & 0x04 ? "" : "S", powerRaw: r[14], powerText: "", note: "",
     bands: r[17] | r[18] << 8,
     extra: { group: r[12], ptt: r[13], flags: r[15], decoder: r.slice(16, 20) }, csvRow: null,

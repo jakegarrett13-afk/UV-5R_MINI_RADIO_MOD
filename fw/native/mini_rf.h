@@ -41,10 +41,9 @@ struct mini_rf {
     uint16_t pa_reg;              /* last REG 0x36 written for TX */
     /* N22 (apps): receive options, all false for the standby radio (then tuning is exactly as N21). */
     bool wide_range;              /* accept 18-660 MHz receive (apps: spectrum, sweeps); UHF path from 300 MHz */
-    bool narrow;                  /* REG 0x43 narrow (0x4048) instead of wide (0x3028) */
+    bool narrow;                  /* REG 0x43 narrow (0x2048, N41) instead of wide (0x3028) */
     bool am;                      /* AM demodulation (5RM fd6818b apply_modulation / set_af_out) */
     bool am_applied;
-    uint16_t saved_73, saved_3d;  /* the Mini's own AFC / IF values, restored when AM ends */
     struct mini_rf_tone tx_tone;  /* N26: CTCSS/DCS sent by the next mini_rf_tx_on (NONE = none) */
     /* N34: the chip's power-on values (read right after the soft reset, before the Mini's init table) of the registers
      * the Mini's stock init writes but the UV-5RM driver never does: 0x17 0x25 0x3A 0x42 0x4C 0x4D 0x4E. */
@@ -56,6 +55,8 @@ bool mini_rf_tune(struct mini_rf *, uint32_t hz);
  * or audio change. path: -1 by frequency, 0 VHF, 1 UHF. False outside the receive range or while transmitting. */
 bool mini_rf_retune(struct mini_rf *, uint32_t hz, int path);
 bool mini_rf_rx_range(const struct mini_rf *, uint32_t hz);
+/* N40: civil airband, 108-136 MHz: AM, receive only (136.000 MHz and up is FM, as before). */
+static inline bool mini_rf_is_air(uint32_t hz) { return hz >= 108000000u && hz < 136000000u; }
 /* N25: scan hop (receive already running): new frequency, r->rx_tone and squelch without REG 0x30 off or settle. */
 bool mini_rf_hop(struct mini_rf *, uint32_t hz);
 void mini_rf_poll(struct mini_rf *);

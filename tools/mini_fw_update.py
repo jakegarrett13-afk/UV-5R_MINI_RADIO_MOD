@@ -7,6 +7,8 @@ Usage (radio on the UPDATE... screen: hold PTT-A + '=' while switching on):
       Sends only pings. Nothing on the radio is touched.
   py mini_fw_update.py COM3 flash IMAGE.ufw SHA256
       The full update. IMAGE must hash to SHA256 or nothing is sent.
+      --loader-baud 9600 (or 38400): speed of the main transfer. 38400 takes about 4 minutes, 9600 about 10. Without
+      it: 38400, but 9600 when the radio is found waiting in the middle of an update that failed before.
 
 Frames: AA 55 | len u16 LE (= 1 + data) | cmd | data | CRC-16/XMODEM u16 LE over all bytes before it.
 Commands: 1 rate, 2 data {off,len}, 3 result, 4 length, 6 ping. Link 9600 8N1, DTR/RTS LOW.
@@ -23,6 +25,7 @@ import serial
 
 APP_BAUD, LOADER_BAUD, MAX_DATA = 9600, 38400, 0x1000
 BAUD, DATA, RESULT, LENGTH, PING = 1, 2, 3, 4, 6
+REPLY_DELAY_S = 0.01      # before each answer to the loader: lets it re-arm its receiver (as Open-UV5R-Mini's flasher)
 LISTEN_S, PING_INTERVAL_S, PING_TOTAL_S, PONG_SETTLE_S, IDLE_S = 2.0, 1.0, 30.0, 0.3, 60.0
 
 RESULT_TEXT = {
@@ -31,10 +34,19 @@ RESULT_TEXT = {
     0x83: "refused: file isn't for this radio's firmware",
     0x86: "already installed / can't replace (nothing erased if before cmd 4)",
     0x87: "nothing written; radio boots the installed app",
+    0x88: "loader: everything was sent, but its final check of the flash failed (see below)",
     0x8A: "app: image is for another stock version (nothing written)",
     0x8F: "loader: other flash layout (nothing erased)",
     0x90: "loader: image runs past the install area (nothing erased)",
 }
+
+HELP_88 = (
+    "The radio stays dark but its loader is waiting, so this can be repeated:",
+    "  1. Leave the cable in, switch the radio off and on with NO keys held, run the same command with --loader-baud 9600.",
+    "  2. If that also ends in 0x88 with an image older than N40, use N40 or newer: on some V0.05 radios the loader also",
+    "     checks factory data that an update can't change, and refuses every older image.",
+    "  3. Still 0x88: please report it, with mini_fw_update.log.",
+)
 
 
 def crc16(data):
@@ -89,8 +101,9 @@ class Parser:
 
 
 class Session:
-    def __init__(self, image):
+    def __init__(self, image, loader_baud=None):
         self.image = image
+        self.loader_baud = loader_baud        # None = choose: 38400, or 9600 when continuing a failed update
         self.rate = APP_BAUD
         self.phase = "listen"
         self.continued = False
@@ -130,12 +143,13 @@ class Session:
         return [], None, None
 
     def loader_rate(self):
-        self.rate = LOADER_BAUD
-        return [frame(BAUD, struct.pack("<I", LOADER_BAUD))], LOADER_BAUD, None
+        self.rate = self.loader_baud
+        return [frame(BAUD, struct.pack("<I", self.rate))], self.rate, None
 
     def on_baud(self, data):
         if self.phase == "listen":
             self.continued, self.phase = True, "loader"
+            self.loader_baud = self.loader_baud or APP_BAUD
             log("loader talked first: continuing an interrupted update")
             return self.loader_rate()
         if self.phase == "ping":
@@ -147,11 +161,12 @@ class Session:
         if self.phase == "app":
             if self.reads > 0:
                 self.phase = "loader"
+                self.loader_baud = self.loader_baud or LOADER_BAUD
                 log("hand-over: app reset into the loader")
                 return self.loader_rate()
             return [], None, None
         if self.phase == "loader":
-            return [frame(BAUD, struct.pack("<I", LOADER_BAUD))], None, None
+            return [frame(BAUD, struct.pack("<I", self.loader_baud))], None, None
         return [], None, None
 
     def on_data(self, data):
@@ -210,6 +225,13 @@ def open_port(port):
 
 
 def main():
+    loader_baud = None
+    if "--loader-baud" in sys.argv:
+        i = sys.argv.index("--loader-baud")
+        if i + 1 >= len(sys.argv) or sys.argv[i + 1] not in (str(APP_BAUD), str(LOADER_BAUD)):
+            raise SystemExit("--loader-baud must be 9600 or 38400")
+        loader_baud = int(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
     port, mode = sys.argv[1], sys.argv[2]
     if mode == "identify":
         image = b""
@@ -229,7 +251,7 @@ def main():
     else:
         raise SystemExit("mode must be identify or flash")
 
-    s = Session(image)
+    s = Session(image, loader_baud)
     p = Parser()
     ser = open_port(port)
 
@@ -242,7 +264,9 @@ def main():
             ser.write(f)
             nbytes += len(f)
         ser.flush()
-        if switch:
+        if switch and switch == link["rate"]:
+            log(f"link stays at {switch} baud")
+        elif switch:
             # Let the reply physically leave the CH340 at the old rate before changing it (10 bits/byte + margin).
             time.sleep(nbytes * 10 / link["rate"] + 0.04)
             ser.reset_input_buffer()
@@ -364,8 +388,10 @@ def main():
             frames, switch, flagged = s.on_frame(*f)
             if flagged:
                 raise SystemExit(f"REFUSED: {flagged}. Nothing more was sent.")
+            if s.phase == "loader" and f[0] == DATA:
+                time.sleep(REPLY_DELAY_S)
             send(frames, switch)
-            if f[0] == DATA and time.monotonic() - last_report > 2:
+            if f[0] == DATA and time.monotonic() - last_report > (2 if link["rate"] == LOADER_BAUD else 5):
                 off, ln = struct.unpack_from("<II", f[1])
                 log(f"{s.phase} read #{s.reads}: {off:#x}+{ln:#x}"
                     + (f" / area {s.area:#x}" if s.area else ""))
@@ -375,6 +401,9 @@ def main():
             f" (length heard: {s.length_heard}, reads {s.reads}, {time.monotonic() - started:.0f} s)")
         if code == 0 and s.result_phase == "loader":
             log("Done. The radio restarts by itself; check the power-on screen and Radio Info.")
+        elif code == 0x88:
+            for line in HELP_88:
+                log(line)
     finally:
         time.sleep(0.5)  # let the last frame (e.g. the result echo) leave the cable before closing
         ser.close()
